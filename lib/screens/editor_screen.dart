@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -123,6 +123,9 @@ class _EditorScreenState extends State<EditorScreen> {
   int _fontPresetIndex = 0;
   int _captionColorIndex = 0;
   int _pillColorIndex = 0;
+  double _overlayFontSize = 18;
+  bool _audioSyncMode = false;
+  static const List<double> _overlayFontPresets = [16, 18, 22, 26];
 
   static const List<String> _aspectPresets = ['Original', '9:16', '16:9', '1:1', '4:5'];
 
@@ -171,7 +174,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final textColor = _captionColors[_captionColorIndex % _captionColors.length];
     return TextStyle(
       color: textColor,
-      fontSize: 16,
+      fontSize: _overlayFontSize,
       fontFamily: preset['family'] as String?,
       fontWeight: preset['weight'] as FontWeight,
       letterSpacing: preset['letterSpacing'] as double,
@@ -1835,7 +1838,67 @@ class _EditorScreenState extends State<EditorScreen> {
                         ],
                       ),
                       const SizedBox(height: 8),
-                      Container(
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          ChoiceChip(
+                            avatar: const Icon(Icons.headphones, size: 16),
+                            label: const Text('Audio Sync', style: TextStyle(fontSize: 12)),
+                            selected: _audioSyncMode,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (selected) {
+                              setState(() => _audioSyncMode = selected);
+                            },
+                          ),
+                          ChoiceChip(
+                            avatar: const Icon(Icons.ondemand_video, size: 16),
+                            label: const Text('Video Preview', style: TextStyle(fontSize: 12)),
+                            selected: !_audioSyncMode,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (selected) {
+                              if (selected) setState(() => _audioSyncMode = false);
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (_audioSyncMode)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const Icon(Icons.graphic_eq, size: 18),
+                                  const SizedBox(width: 6),
+                                  const Expanded(
+                                    child: Text(
+                                      'Audio Sync Mode — sync lyrics to audio first, then switch to Video Preview.',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                displayOverlayText,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, fontStyle: FontStyle.italic),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        Container(
                         height: 210,
                         width: double.infinity,
                         decoration: BoxDecoration(
@@ -1949,6 +2012,58 @@ class _EditorScreenState extends State<EditorScreen> {
                                   _pillColorIndex = (_pillColorIndex + 1) % _pillColors.length;
                                 });
                               },
+                            ),
+                            const SizedBox(width: 6),
+                            GestureDetector(
+                              onLongPress: () async {
+                                double tempSize = _overlayFontSize;
+                                await showModalBottomSheet<void>(
+                                  context: context,
+                                  builder: (sheetCtx) {
+                                    return StatefulBuilder(
+                                      builder: (ctx, setModalState) {
+                                        return Padding(
+                                          padding: const EdgeInsets.all(16),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                'Lyric Text Size: px',
+                                                style: const TextStyle(fontWeight: FontWeight.bold),
+                                              ),
+                                              Slider(
+                                                min: 14,
+                                                max: 30,
+                                                divisions: 16,
+                                                value: tempSize,
+                                                onChanged: (val) {
+                                                  setModalState(() => tempSize = val);
+                                                  setState(() => _overlayFontSize = val);
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                      },
+                                    );
+                                  },
+                                );
+                              },
+                              child: ActionChip(
+                                avatar: const Icon(Icons.format_size, size: 16),
+                                label: Text(
+                                  'Size ',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    final nextIdx = (_overlayFontPresets.indexOf(_overlayFontSize) + 1) %
+                                        _overlayFontPresets.length;
+                                    _overlayFontSize = _overlayFontPresets[nextIdx];
+                                  });
+                                },
+                              ),
                             ),
                           ],
                         ),
