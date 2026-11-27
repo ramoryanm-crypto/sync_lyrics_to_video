@@ -1190,12 +1190,16 @@ class _EditorScreenState extends State<EditorScreen> {
           lower == '(pause)';
       if (isMarker) return [trimmed];
 
+      const maxChars = 36;
+      const maxWords = 6;
+      const maxMergedChars = 42;
+
       final words = trimmed.split(RegExp(r'\s+'));
-      if (trimmed.length <= 44 && words.length <= 7) {
+      if (trimmed.length <= maxChars && words.length <= maxWords) {
         return [trimmed];
       }
 
-      // First break on strong sentence/clause punctuation if present.
+      // Break on natural sentence/clause punctuation first, like YouTube captions.
       final clauseParts = trimmed
           .split(RegExp(r'(?<=[.!?…;:])\s+|\s*,\s+'))
           .map((p) => p.trim())
@@ -1205,7 +1209,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final chunks = <String>[];
       for (final part in clauseParts.isEmpty ? [trimmed] : clauseParts) {
         final partWords = part.split(RegExp(r'\s+'));
-        if (part.length <= 44 && partWords.length <= 7) {
+        if (part.length <= maxChars && partWords.length <= maxWords) {
           chunks.add(part);
           continue;
         }
@@ -1213,7 +1217,7 @@ class _EditorScreenState extends State<EditorScreen> {
         for (final w in partWords) {
           final candidate = current.isEmpty ? w : '$current $w';
           final currentCount = current.isEmpty ? 0 : current.split(RegExp(r'\s+')).length;
-          if (candidate.length > 44 || currentCount >= 7) {
+          if (candidate.length > maxChars || currentCount >= maxWords) {
             if (current.isNotEmpty) chunks.add(current);
             current = w;
           } else {
@@ -1222,7 +1226,25 @@ class _EditorScreenState extends State<EditorScreen> {
         }
         if (current.isNotEmpty) chunks.add(current);
       }
-      return chunks.isEmpty ? [trimmed] : chunks;
+
+      // Prevent tiny 1-word orphan tails when they fit naturally on the prior caption.
+      final balanced = <String>[];
+      for (final chunk in chunks) {
+        final chunkWords = chunk.split(RegExp(r'\s+'));
+        final isShortOrphan = chunkWords.length == 1 && chunk.length <= 5;
+        if (isShortOrphan && balanced.isNotEmpty) {
+          final prev = balanced.last;
+          final merged = '$prev $chunk';
+          final mergedWords = merged.split(RegExp(r'\s+')).length;
+          if (merged.length <= maxMergedChars && mergedWords <= maxWords + 1) {
+            balanced[balanced.length - 1] = merged;
+            continue;
+          }
+        }
+        balanced.add(chunk);
+      }
+
+      return balanced.isEmpty ? [trimmed] : balanced;
     }
 
     final expandedLines = <LyricLine>[];
@@ -1235,15 +1257,17 @@ class _EditorScreenState extends State<EditorScreen> {
     final weights = expandedLines.map((line) {
       final words = _tokenizeWords(line.text);
       final wordWeight = words.isEmpty ? 1.0 : words.length.toDouble();
-      final charWeight = line.text.trim().length / 18.0;
-      return (wordWeight + charWeight).clamp(1.0, 14.0);
+      final charWeight = line.text.trim().length / 15.0;
+      final endsClause = RegExp(r'[.!?…;:]$').hasMatch(line.text.trim());
+      final breathBonus = endsClause ? 0.45 : 0.0;
+      return (wordWeight + charWeight + breathBonus).clamp(1.0, 12.0);
     }).toList();
     final naturalSpanMs = weights.fold<int>(
       0,
-      (acc, w) => acc + (950 + (w * 280).round()).clamp(1150, 3100),
+      (acc, w) => acc + (900 + (w * 260).round()).clamp(1100, 2900),
     );
     final maxAllowedEndMs = totalMs > vocalStartMs
-        ? (totalMs - 400).clamp(vocalStartMs, totalMs)
+        ? (totalMs - 350).clamp(vocalStartMs, totalMs)
         : (vocalStartMs + naturalSpanMs);
     final spanMs = (vocalStartMs + naturalSpanMs) <= maxAllowedEndMs
         ? naturalSpanMs
@@ -1281,7 +1305,7 @@ class _EditorScreenState extends State<EditorScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          'Auto-broke & synced ${_lines.length} lines from ${rawVocalStart.toStringAsFixed(1)}s and started playback.',
+          'Synced ${_lines.length} YouTube-style caption lines from ${rawVocalStart.toStringAsFixed(1)}s and started playback.',
         ),
       ),
     );
