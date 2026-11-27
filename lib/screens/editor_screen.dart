@@ -172,9 +172,12 @@ class _EditorScreenState extends State<EditorScreen> {
   TextStyle _currentOverlayTextStyle() {
     final preset = _fontPresets[_fontPresetIndex % _fontPresets.length];
     final textColor = _captionColors[_captionColorIndex % _captionColors.length];
+    final ratio = _resolvedCanvasAspectRatio();
+    final portraitScale = ratio < 0.75 ? 0.64 : (ratio < 1.0 ? 0.78 : 0.92);
+    final scaledSize = (_overlayFontSize * portraitScale).clamp(11.0, 28.0);
     return TextStyle(
       color: textColor,
-      fontSize: _overlayFontSize,
+      fontSize: scaledSize,
       fontFamily: preset['family'] as String?,
       fontWeight: preset['weight'] as FontWeight,
       letterSpacing: preset['letterSpacing'] as double,
@@ -317,17 +320,50 @@ class _EditorScreenState extends State<EditorScreen> {
                   children: [
                     Row(
                       children: [
-                        Text(
-                          'Lyrics & Timestamps (${_lines.length})',
-                          style: Theme.of(context).textTheme.titleMedium,
+                        Expanded(
+                          child: Text(
+                            'Lyrics & Timestamps (${_lines.length})',
+                            style: Theme.of(context).textTheme.titleMedium,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 6),
+                        Text(
+                          _formatClock(_currentTimeMs),
+                          style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        FilledButton.tonalIcon(
+                          onPressed: () {
+                            _toggleStopwatch();
+                            refreshBoth(() {});
+                            setSheetState(() {});
+                          },
+                          icon: Icon(
+                            (_stopwatch.isRunning || (_hasActiveVideo && _videoController!.value.isPlaying))
+                                ? Icons.pause
+                                : Icons.play_arrow,
+                            size: 18,
+                          ),
+                          label: Text(
+                            (_stopwatch.isRunning || (_hasActiveVideo && _videoController!.value.isPlaying))
+                                ? 'Pause'
+                                : 'Play',
+                          ),
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          ),
+                        ),
                         IconButton(
                           icon: const Icon(Icons.close),
                           onPressed: () => Navigator.of(sheetContext).pop(),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 6),
                     Row(
                       children: [
                         Expanded(
@@ -381,7 +417,11 @@ class _EditorScreenState extends State<EditorScreen> {
                 : null,
                             leading: InkWell(
                               borderRadius: BorderRadius.circular(6),
-                              onTap: () async {
+                              onTap: () {
+                                _stampLineAtIndex(index);
+                                refreshBoth(() {});
+                              },
+                              onLongPress: () async {
                                 await _editLineTimestamp(index);
                                 refreshBoth(() {});
                               },
@@ -406,9 +446,23 @@ class _EditorScreenState extends State<EditorScreen> {
                                 setSheetState(() {});
                               },
                             ),
-                            onTap: () {
+                            onTap: () async {
+                              final isPlayingNow = _stopwatch.isRunning ||
+                                  (_hasActiveVideo && _videoController!.value.isPlaying);
+                              if (isPlayingNow) {
+                                _stampLineAtIndex(index);
+                                refreshBoth(() {});
+                                setSheetState(() {});
+                                return;
+                              }
                               refreshBoth(() => _selectedIndex = index);
                               _scrollToSelectedLine(animated: true);
+                              final stampedMs = _lines[index].timestampMs;
+                              if (stampedMs != null) {
+                                await _seekToMs(stampedMs);
+                                refreshBoth(() {});
+                                setSheetState(() {});
+                              }
                             },
                           );
                         },
@@ -603,13 +657,37 @@ class _EditorScreenState extends State<EditorScreen> {
     });
     if (rawPath == null || rawPath.trim().isEmpty) return;
     final rawTrimmed = rawPath.trim().replaceAll('"', '');
-    if (!_isSupportedVideoPath(rawTrimmed)) {
+    final isContentUri = rawTrimmed.toLowerCase().startsWith('content://');
+    if (!isContentUri && !_isSupportedVideoPath(rawTrimmed)) {
       setState(() {
         _videoError = 'Unsupported video format: $rawTrimmed';
       });
       return;
     }
-    final cleanPath = _normalizeMediaPath(rawTrimmed);
+    final cleanPath = isContentUri ? rawTrimmed : _normalizeMediaPath(rawTrimmed);
+    if (isContentUri) {
+      final controller = VideoPlayerController.contentUri(Uri.parse(rawTrimmed));
+      try {
+        await controller.initialize();
+        await controller.setVolume(1.0);
+        if (!mounted) {
+          await controller.dispose();
+          return;
+        }
+        setState(() {
+          _videoController = controller;
+          _isVideoReady = true;
+          _videoError = null;
+        });
+      } catch (e) {
+        await controller.dispose();
+        if (!mounted) return;
+        setState(() {
+          _videoError = 'Could not load video/audio: $e';
+        });
+      }
+      return;
+    }
     if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://')) {
       final controller = VideoPlayerController.networkUrl(Uri.parse(cleanPath));
       try {
@@ -1514,6 +1592,21 @@ class _EditorScreenState extends State<EditorScreen> {
       ),
     );
   }
+  void _stampLineAtIndex(int index) {
+    if (_lines.isEmpty || index < 0 || index >= _lines.length) return;
+    final stampMs = _currentTimeMs;
+    setState(() {
+      _lines[index].timestampMs = stampMs;
+      if (index < _lines.length - 1) {
+        _selectedIndex = index + 1;
+      } else {
+        _selectedIndex = index;
+      }
+    });
+    _scrollToSelectedLine(animated: true);
+    _saveProject();
+  }
+
   void _stampCurrentTime() {
     if (_lines.isEmpty) return;
     final stampMs = _currentTimeMs;
@@ -1945,11 +2038,11 @@ class _EditorScreenState extends State<EditorScreen> {
                                   Align(
                                     alignment: const Alignment(0, 0.58),
                                     child: Padding(
-                                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                                      padding: const EdgeInsets.symmetric(horizontal: 6),
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 6,
+                                          horizontal: 8,
+                                          vertical: 4,
                                         ),
                                         decoration: BoxDecoration(
                                           color: _pillColors[_pillColorIndex % _pillColors.length],
@@ -1958,8 +2051,8 @@ class _EditorScreenState extends State<EditorScreen> {
                                         child: Text(
                                           displayOverlayText,
                                           textAlign: TextAlign.center,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
+                                          maxLines: 3,
+                                          overflow: TextOverflow.clip,
                                           style: _currentOverlayTextStyle(),
                                         ),
                                       ),
@@ -2247,3 +2340,4 @@ class _ExportPreviewTab extends StatelessWidget {
     );
   }
 }
+
