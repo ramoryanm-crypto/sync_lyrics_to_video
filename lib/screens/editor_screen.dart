@@ -1178,7 +1178,61 @@ class _EditorScreenState extends State<EditorScreen> {
     final totalMs = (totalSec * 1000).round();
     final rawVocalStart = double.tryParse((dialogResult['vocalStart'] ?? '0.5').trim()) ?? 0.5;
     final vocalStartMs = rawVocalStart < 0 ? 0 : (rawVocalStart * 1000).round();
-    final weights = _lines.map((line) {
+    List<String> splitLongLyricLine(String raw) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return [''];
+      final lower = trimmed.toLowerCase();
+      final isMarker = trimmed == '-' ||
+          trimmed == '--' ||
+          trimmed == '...' ||
+          lower == 'pause' ||
+          lower == '[pause]' ||
+          lower == '(pause)';
+      if (isMarker) return [trimmed];
+
+      final words = trimmed.split(RegExp(r'\s+'));
+      if (trimmed.length <= 44 && words.length <= 7) {
+        return [trimmed];
+      }
+
+      // First break on strong sentence/clause punctuation if present.
+      final clauseParts = trimmed
+          .split(RegExp(r'(?<=[.!?…;:])\s+|\s*,\s+'))
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty)
+          .toList();
+
+      final chunks = <String>[];
+      for (final part in clauseParts.isEmpty ? [trimmed] : clauseParts) {
+        final partWords = part.split(RegExp(r'\s+'));
+        if (part.length <= 44 && partWords.length <= 7) {
+          chunks.add(part);
+          continue;
+        }
+        var current = '';
+        for (final w in partWords) {
+          final candidate = current.isEmpty ? w : '$current $w';
+          final currentCount = current.isEmpty ? 0 : current.split(RegExp(r'\s+')).length;
+          if (candidate.length > 44 || currentCount >= 7) {
+            if (current.isNotEmpty) chunks.add(current);
+            current = w;
+          } else {
+            current = candidate;
+          }
+        }
+        if (current.isNotEmpty) chunks.add(current);
+      }
+      return chunks.isEmpty ? [trimmed] : chunks;
+    }
+
+    final expandedLines = <LyricLine>[];
+    for (final existing in _lines) {
+      for (final piece in splitLongLyricLine(existing.text)) {
+        expandedLines.add(LyricLine(text: piece));
+      }
+    }
+
+    final weights = expandedLines.map((line) {
       final words = _tokenizeWords(line.text);
       final wordWeight = words.isEmpty ? 1.0 : words.length.toDouble();
       final charWeight = line.text.trim().length / 18.0;
@@ -1199,6 +1253,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final totalWeight = weights.fold<double>(0.0, (acc, w) => acc + w);
 
     setState(() {
+      _lines = expandedLines;
       var elapsedMs = 0.0;
       for (var i = 0; i < _lines.length; i++) {
         var nextMs = i == 0 ? vocalStartMs : (vocalStartMs + elapsedMs).round();
@@ -1215,10 +1270,18 @@ class _EditorScreenState extends State<EditorScreen> {
     });
     await _saveProject();
     if (!mounted) return;
+    await _seekToMs(vocalStartMs);
+    if (!mounted) return;
+    final alreadyPlaying = _stopwatch.isRunning ||
+        (_hasActiveVideo && _videoController!.value.isPlaying);
+    if (!alreadyPlaying) {
+      _toggleStopwatch();
+    }
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          'Synced  lines from s using natural phrase pacing.',
+          'Auto-broke & synced ${_lines.length} lines from ${rawVocalStart.toStringAsFixed(1)}s and started playback.',
         ),
       ),
     );
