@@ -1,0 +1,967 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../models/lyric_line.dart';
+
+class EditorScreen extends StatefulWidget {
+  const EditorScreen({super.key});
+
+  @override
+  State<EditorScreen> createState() => _EditorScreenState();
+}
+
+class _EditorScreenState extends State<EditorScreen> {
+  static const MethodChannel _pickerChannel =
+      MethodChannel('com.example.sync_lyrics_to_video/video_picker');
+
+  final TextEditingController _lineController = TextEditingController();
+  final FocusNode _lineFocusNode = FocusNode();
+  final Stopwatch _stopwatch = Stopwatch();
+  Timer? _uiTimer;
+
+  int _clockOffsetMs = 0;
+  String? _videoFilePath;
+  String? _videoDisplayName;
+  bool _isSyncingLyrics = false;
+
+  List<LyricLine> _lines = [
+    LyricLine(text: 'First verse line goes here'),
+    LyricLine(text: 'Second verse line goes here'),
+  ];
+  int _selectedIndex = 0;
+
+  File get _projectFile {
+    if (Platform.isAndroid) {
+      return File(
+        '/data/user/0/com.example.sync_lyrics_to_video/files/lyrics_project.json',
+      );
+    }
+    return File('${Directory.systemTemp.path}/lyrics_project.json');
+  }
+
+  int get _currentTimeMs {
+    final raw = _stopwatch.elapsedMilliseconds + _clockOffsetMs;
+    return raw < 0 ? 0 : raw;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProject();
+    _uiTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (_stopwatch.isRunning && mounted) {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _uiTimer?.cancel();
+    _lineFocusNode.dispose();
+    _lineController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProject() async {
+    try {
+      final file = _projectFile;
+      if (!await file.exists()) return;
+      final raw = await file.readAsString();
+      final decoded = jsonDecode(raw);
+
+      if (decoded is List<dynamic>) {
+        final loaded = decoded
+            .map((item) => LyricLine.fromJson(item as Map<String, dynamic>))
+            .toList();
+        if (!mounted) return;
+        setState(() {
+          _lines = loaded;
+          _selectedIndex = 0;
+        });
+      } else if (decoded is Map<String, dynamic>) {
+        final rawLines = (decoded['lines'] as List<dynamic>? ?? []);
+        final loaded = rawLines
+            .map((item) => LyricLine.fromJson(item as Map<String, dynamic>))
+            .toList();
+        final savedVideo = decoded['videoPath'] as String?;
+        final savedName = decoded['videoName'] as String?;
+        if (!mounted) return;
+        setState(() {
+          _lines = loaded;
+          _videoFilePath =
+              (savedVideo != null && savedVideo.trim().isNotEmpty)
+                  ? savedVideo.trim()
+                  : null;
+          _videoDisplayName =
+              (savedName != null && savedName.trim().isNotEmpty)
+                  ? savedName.trim()
+                  : null;
+          _selectedIndex = 0;
+        });
+      }
+    } catch (_) {
+      // Keep default starter lines if file is unreadable
+    }
+  }
+
+  Future<void> _saveProject() async {
+    try {
+      final file = _projectFile;
+      await file.parent.create(recursive: true);
+      final payload = {
+        'videoPath': _videoFilePath,
+        'videoName': _videoDisplayName,
+        'lines': _lines.map((l) => l.toJson()).toList(),
+      };
+      await file.writeAsString(jsonEncode(payload));
+    } catch (_) {
+      // Ignore write failures silently
+    }
+  }
+
+  Future<void> _pickVideoFromDevice() async {
+    try {
+      final res =
+          await _pickerChannel.invokeMapMethod<String, dynamic>('pickVideo');
+      if (res == null || !mounted) return;
+      final pickedUri = (res['uri'] as String?)?.trim();
+      final pickedName = (res['name'] as String?)?.trim();
+      if (pickedUri == null || pickedUri.isEmpty) return;
+
+      setState(() {
+        _videoFilePath = pickedUri;
+        _videoDisplayName =
+            (pickedName != null && pickedName.isNotEmpty)
+                ? pickedName
+                : pickedUri.split(RegExp(r'[/\\]')).last;
+      });
+      await _saveProject();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Selected video: ${_videoDisplayName ?? pickedUri}'),
+        ),
+      );
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not open file picker: ${e.message ?? e.code}'),
+        ),
+      );
+    }
+  }
+
+  void _openVideoPathDialog() {
+    final pathController = TextEditingController(
+      text: _videoFilePath ?? '',
+    );
+    final pathFocusNode = FocusNode();
+
+    showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Lip-Synced Video Source'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ElevatedButton.icon(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop('__PICK_DEVICE__');
+                },
+                icon: const Icon(Icons.folder_open),
+                label: const Text('Browse Device Files'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: pathController,
+                focusNode: pathFocusNode,
+                enableInteractiveSelection: true,
+                onSubmitted: (val) => Navigator.of(dialogContext).pop(val),
+                decoration: const InputDecoration(
+                  hintText: '/sdcard/Download/track_video.mp4',
+                  helperText: 'Or enter a direct path / URI manually',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            if (_videoFilePath != null)
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop('__REMOVE__'),
+                child: const Text('Remove'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(pathController.text),
+              child: const Text('Save Path'),
+            ),
+          ],
+        );
+      },
+    ).then((value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        pathFocusNode.dispose();
+        pathController.dispose();
+      });
+      if (value == null) return;
+      if (value == '__PICK_DEVICE__') {
+        _pickVideoFromDevice();
+        return;
+      }
+      if (value == '__REMOVE__') {
+        setState(() {
+          _videoFilePath = null;
+          _videoDisplayName = null;
+        });
+        _saveProject();
+        return;
+      }
+      final cleaned = value.trim();
+      setState(() {
+        _videoFilePath = cleaned.isEmpty ? null : cleaned;
+        _videoDisplayName = cleaned.isEmpty
+            ? null
+            : cleaned.split(RegExp(r'[/\\]')).last;
+      });
+      _saveProject();
+    });
+  }
+
+  /// Draft auto-sync helper: distributes pasted lines across a target duration
+  /// (in seconds) so the on-screen lyric overlay can be previewed right away.
+  /// Replace `_runAudioLyricAlignment` with a real speech/forced-alignment
+  /// engine or API when you add audio decoding.
+  Future<void> _syncLyricsWithVideo() async {
+    if (_videoFilePath == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Attach a lip-synced video first.')),
+      );
+      return;
+    }
+    if (_lines.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Paste or add lyric lines first.')),
+      );
+      return;
+    }
+
+    final durationController = TextEditingController(text: '60');
+    final durationFocusNode = FocusNode();
+
+    final secondsInput = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Sync Lyrics with Video'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'On-device audio speech recognition is not bundled yet. '
+                'Enter the video vocal span in seconds to auto-space your '
+                'pasted lines for live overlay preview and fine-tuning.',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: durationController,
+                focusNode: durationFocusNode,
+                enableInteractiveSelection: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                autofocus: true,
+                onSubmitted: (val) => Navigator.of(dialogContext).pop(val),
+                decoration: const InputDecoration(
+                  labelText: 'Vocal / Video Duration (seconds)',
+                  hintText: 'e.g. 180',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(durationController.text),
+              child: const Text('Sync Lines'),
+            ),
+          ],
+        );
+      },
+    );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      durationFocusNode.dispose();
+      durationController.dispose();
+    });
+
+    if (secondsInput == null || !mounted) return;
+    final totalSec = double.tryParse(secondsInput.trim());
+    if (totalSec == null || totalSec <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter a valid duration greater than 0.')),
+      );
+      return;
+    }
+
+    setState(() => _isSyncingLyrics = true);
+    final totalMs = (totalSec * 1000).round();
+    final stepMs = _lines.length == 1 ? 0 : (totalMs / _lines.length).round();
+
+    setState(() {
+      for (var i = 0; i < _lines.length; i++) {
+        _lines[i].timestampMs = i * stepMs;
+      }
+      _selectedIndex = 0;
+      _isSyncingLyrics = false;
+    });
+    await _saveProject();
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Draft-synced ${_lines.length} lines across ${totalSec.toStringAsFixed(1)}s. '
+          'Use -100ms / +100ms or Stamp to lock exact audio hits.',
+        ),
+      ),
+    );
+  }
+
+  void _toggleStopwatch() {
+    setState(() {
+      if (_stopwatch.isRunning) {
+        _stopwatch.stop();
+      } else {
+        _stopwatch.start();
+      }
+    });
+  }
+
+  void _resetStopwatch() {
+    setState(() {
+      _stopwatch.stop();
+      _stopwatch.reset();
+      _clockOffsetMs = 0;
+    });
+  }
+
+  void _openSetClockDialog() {
+    final initialSec = (_currentTimeMs / 1000).toStringAsFixed(2);
+    final timeController = TextEditingController(text: initialSec);
+    final timeFocusNode = FocusNode();
+
+    showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Set Sync Clock (Seconds)'),
+          content: TextField(
+            controller: timeController,
+            focusNode: timeFocusNode,
+            enableInteractiveSelection: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            textInputAction: TextInputAction.done,
+            autofocus: true,
+            onSubmitted: (val) => Navigator.of(dialogContext).pop(val),
+            decoration: const InputDecoration(
+              hintText: 'e.g. 12.50',
+              helperText: 'Enter lip-synced video position in seconds',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(timeController.text),
+              child: const Text('Apply'),
+            ),
+          ],
+        );
+      },
+    ).then((value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        timeFocusNode.dispose();
+        timeController.dispose();
+      });
+      if (value == null) return;
+      final parsedSec = double.tryParse(value.trim());
+      if (parsedSec == null || parsedSec < 0) return;
+      final targetMs = (parsedSec * 1000).round();
+      setState(() {
+        _clockOffsetMs = targetMs - _stopwatch.elapsedMilliseconds;
+      });
+    });
+  }
+
+  void _addLine() {
+    final text = _lineController.text.trim();
+    if (text.isEmpty) return;
+    setState(() {
+      _lines.add(LyricLine(text: text));
+      _selectedIndex = _lines.length - 1;
+      _lineController.clear();
+    });
+    _lineFocusNode.requestFocus();
+    _saveProject();
+  }
+
+  void _addBulkLines(String rawText) {
+    final lines = rawText
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) return;
+
+    setState(() {
+      final startIndex = _lines.length;
+      _lines.addAll(lines.map((text) => LyricLine(text: text)));
+      _selectedIndex = startIndex;
+    });
+    _saveProject();
+  }
+
+  void _openBulkPasteDialog() {
+    final bulkController = TextEditingController();
+    final bulkFocusNode = FocusNode();
+
+    showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Paste Full Lyrics'),
+          content: TextField(
+            controller: bulkController,
+            focusNode: bulkFocusNode,
+            enableInteractiveSelection: true,
+            keyboardType: TextInputType.multiline,
+            maxLines: 8,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: 'Paste full lyrics here, one line per row...',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(bulkController.text),
+              child: const Text('Import Lines'),
+            ),
+          ],
+        );
+      },
+    ).then((importedText) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        bulkFocusNode.dispose();
+        bulkController.dispose();
+      });
+      if (importedText != null && importedText.trim().isNotEmpty) {
+        _addBulkLines(importedText);
+      }
+    });
+  }
+
+  void _stampCurrentTime() {
+    if (_lines.isEmpty) return;
+    final stampMs = _currentTimeMs;
+    setState(() {
+      _lines[_selectedIndex].timestampMs = stampMs;
+      if (_selectedIndex < _lines.length - 1) {
+        _selectedIndex++;
+      }
+    });
+    _saveProject();
+  }
+
+  void _nudgeSelectedTimestamp(int deltaMs) {
+    if (_lines.isEmpty || _selectedIndex < 0 || _selectedIndex >= _lines.length) {
+      return;
+    }
+    final line = _lines[_selectedIndex];
+    final baseMs = line.timestampMs ?? _currentTimeMs;
+    final updatedMs = (baseMs + deltaMs) < 0 ? 0 : (baseMs + deltaMs);
+    setState(() {
+      line.timestampMs = updatedMs;
+    });
+    _saveProject();
+  }
+
+  void _deleteLine(int index) {
+    if (index < 0 || index >= _lines.length) return;
+    setState(() {
+      _lines.removeAt(index);
+      if (_lines.isEmpty) {
+        _selectedIndex = 0;
+      } else if (_selectedIndex >= _lines.length) {
+        _selectedIndex = _lines.length - 1;
+      }
+    });
+    _saveProject();
+  }
+
+  Future<void> _clearAllLines() async {
+    setState(() {
+      _lines = [];
+      _selectedIndex = 0;
+      _stopwatch.stop();
+      _stopwatch.reset();
+      _clockOffsetMs = 0;
+    });
+    await _saveProject();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Cleared all lyric lines.')),
+    );
+  }
+
+  int? _activeSyncedLineIndex(int posMs) {
+    if (!_stopwatch.isRunning && posMs == 0) return null;
+    int? activeIdx;
+    int bestTs = -1;
+    for (var i = 0; i < _lines.length; i++) {
+      final ts = _lines[i].timestampMs;
+      if (ts != null && ts <= posMs && ts >= bestTs) {
+        bestTs = ts;
+        activeIdx = i;
+      }
+    }
+    return activeIdx;
+  }
+
+  String _formatClock(int ms) {
+    final clamped = ms < 0 ? 0 : ms;
+    final totalCs = clamped ~/ 10;
+    final mins = (totalCs ~/ 6000).toString().padLeft(2, '0');
+    final secs = ((totalCs % 6000) ~/ 100).toString().padLeft(2, '0');
+    final cs = (totalCs % 100).toString().padLeft(2, '0');
+    return '$mins:$secs.$cs';
+  }
+
+  String _formatSrtTime(int ms) {
+    final clamped = ms < 0 ? 0 : ms;
+    final hours = (clamped ~/ 3600000).toString().padLeft(2, '0');
+    final mins = ((clamped % 3600000) ~/ 60000).toString().padLeft(2, '0');
+    final secs = ((clamped % 60000) ~/ 1000).toString().padLeft(2, '0');
+    final millis = (clamped % 1000).toString().padLeft(3, '0');
+    return '$hours:$mins:$secs,$millis';
+  }
+
+  String _buildLrc() {
+    final buffer = StringBuffer();
+    for (final line in _lines) {
+      final ts = line.timestampMs;
+      if (ts == null) continue;
+      buffer.writeln('[${_formatClock(ts)}] ${line.text}');
+    }
+    return buffer.toString().trimRight();
+  }
+
+  String _buildSrt() {
+    final stamped = _lines.where((l) => l.timestampMs != null).toList();
+    if (stamped.isEmpty) return '';
+
+    final buffer = StringBuffer();
+    for (var i = 0; i < stamped.length; i++) {
+      final startMs = stamped[i].timestampMs!;
+      final endMs = (i + 1 < stamped.length)
+          ? stamped[i + 1].timestampMs!
+          : startMs + 2000;
+      buffer.writeln('${i + 1}');
+      buffer.writeln('${_formatSrtTime(startMs)} --> ${_formatSrtTime(endMs)}');
+      buffer.writeln(stamped[i].text);
+      if (i < stamped.length - 1) {
+        buffer.writeln();
+      }
+    }
+    return buffer.toString().trimRight();
+  }
+
+  Future<void> _copyText(String content, String label) async {
+    if (content.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Stamp at least one line before exporting.')),
+      );
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: content));
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$label copied to clipboard.')),
+    );
+  }
+
+  void _openExportSheet() {
+    final lrcText = _buildLrc();
+    final srtText = _buildSrt();
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return DefaultTabController(
+          length: 2,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Export Synced Lyrics',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                const TabBar(
+                  tabs: [
+                    Tab(text: 'LRC'),
+                    Tab(text: 'SRT'),
+                  ],
+                ),
+                SizedBox(
+                  height: 220,
+                  child: TabBarView(
+                    children: [
+                      _ExportPreviewTab(
+                        content: lrcText,
+                        emptyMessage: 'No stamped lines yet for LRC.',
+                        onCopy: () => _copyText(lrcText, 'LRC lyrics'),
+                      ),
+                      _ExportPreviewTab(
+                        content: srtText,
+                        emptyMessage: 'No stamped lines yet for SRT.',
+                        onCopy: () => _copyText(srtText, 'SRT subtitles'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final nowMs = _currentTimeMs;
+    final activeSyncedIndex = _activeSyncedLineIndex(nowMs);
+    final overlayText = activeSyncedIndex != null
+        ? _lines[activeSyncedIndex].text
+        : (_videoFilePath != null
+            ? 'Press Start to preview synced lyrics overlay'
+            : 'Attach a video to enable Sync Lyrics with Video');
+    final videoTitle = _videoFilePath == null
+        ? 'No lip-synced video selected'
+        : (_videoDisplayName ?? _videoFilePath!.split(RegExp(r'[/\\]')).last);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () {
+        if (_lineFocusNode.hasFocus) {
+          _lineFocusNode.unfocus();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Lyric Timestamp Editor'),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.folder_open),
+              tooltip: 'Browse device for video',
+              onPressed: _pickVideoFromDevice,
+            ),
+            IconButton(
+              icon: const Icon(Icons.playlist_add),
+              tooltip: 'Paste full lyrics',
+              onPressed: _openBulkPasteDialog,
+            ),
+            IconButton(
+              icon: const Icon(Icons.delete_sweep_outlined),
+              tooltip: 'Clear all lines',
+              onPressed: _lines.isEmpty ? null : _clearAllLines,
+            ),
+            IconButton(
+              icon: const Icon(Icons.download),
+              tooltip: 'Export lyrics',
+              onPressed: _openExportSheet,
+            ),
+          ],
+        ),
+        body: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.videocam_outlined),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  videoTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                Text(
+                                  _videoFilePath ??
+                                      'Tap Browse to pick a video from storage',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: _openVideoPathDialog,
+                            child: Text(
+                              _videoFilePath == null ? 'Browse' : 'Change',
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_videoFilePath != null) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black87,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            overlayText,
+                            textAlign: TextAlign.center,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        ElevatedButton.icon(
+                          onPressed: _isSyncingLyrics ? null : _syncLyricsWithVideo,
+                          icon: const Icon(Icons.auto_awesome),
+                          label: const Text('Sync Lyrics with Video'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              GestureDetector(
+                onTap: _openSetClockDialog,
+                child: Text(
+                  _formatClock(nowMs),
+                  style: Theme.of(context).textTheme.headlineMedium,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ElevatedButton(
+                    onPressed: _toggleStopwatch,
+                    child: Text(_stopwatch.isRunning ? 'Pause' : 'Start'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _resetStopwatch,
+                    child: const Text('Reset'),
+                  ),
+                  TextButton(
+                    onPressed: _openSetClockDialog,
+                    child: const Text('Set Time'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 12,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton(
+                    onPressed: _lines.isEmpty
+                        ? null
+                        : () => _nudgeSelectedTimestamp(-100),
+                    child: const Text('-100ms'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _lines.isEmpty
+                        ? null
+                        : () => _nudgeSelectedTimestamp(100),
+                    child: const Text('+100ms'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _lineController,
+                      focusNode: _lineFocusNode,
+                      enableInteractiveSelection: true,
+                      keyboardType: TextInputType.text,
+                      textInputAction: TextInputAction.done,
+                      onTap: () {
+                        if (!_lineFocusNode.hasFocus) {
+                          _lineFocusNode.requestFocus();
+                        }
+                      },
+                      onSubmitted: (_) => _addLine(),
+                      decoration: const InputDecoration(
+                        hintText: 'Add a lyric line...',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    onPressed: _addLine,
+                    child: const Text('Add'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: _lines.length,
+                  itemBuilder: (context, index) {
+                    final line = _lines[index];
+                    final isSelected = index == _selectedIndex;
+                    final isNowPlayingLine = index == activeSyncedIndex;
+                    return ListTile(
+                      selected: isSelected,
+                      tileColor: isNowPlayingLine
+                          ? Theme.of(context)
+                              .colorScheme
+                              .primaryContainer
+                              .withAlpha(110)
+                          : null,
+                      leading: Text(line.formattedTime()),
+                      title: Text(
+                        line.text,
+                        style: TextStyle(
+                          fontWeight: isNowPlayingLine
+                              ? FontWeight.bold
+                              : FontWeight.normal,
+                        ),
+                      ),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline),
+                        tooltip: 'Delete line',
+                        onPressed: () => _deleteLine(index),
+                      ),
+                      onTap: () => setState(() => _selectedIndex = index),
+                    );
+                  },
+                ),
+              ),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: _lines.isEmpty ? null : _stampCurrentTime,
+                  child: const Text('Stamp Timestamp on Selected Line'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExportPreviewTab extends StatelessWidget {
+  final String content;
+  final String emptyMessage;
+  final VoidCallback onCopy;
+
+  const _ExportPreviewTab({
+    required this.content,
+    required this.emptyMessage,
+    required this.onCopy,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.grey.shade400),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: SingleChildScrollView(
+                child: Text(
+                  content.isEmpty ? emptyMessage : content,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          ElevatedButton.icon(
+            onPressed: content.isEmpty ? null : onCopy,
+            icon: const Icon(Icons.copy),
+            label: const Text('Copy to Clipboard'),
+          ),
+        ],
+      ),
+    );
+  }
+}

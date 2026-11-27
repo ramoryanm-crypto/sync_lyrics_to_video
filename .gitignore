@@ -1,0 +1,33 @@
+﻿# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.buildlog/
+.history
+.svn/
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Flutter / Dart / Pub
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+pubspec.lock
+
+# Android / Gradle
+android/**/captures/
+android/**/gradlew
+android/**/gradlew.bat
+android/**/local.properties
+android/**/gradle-wrapper.jar
+android/.gradle/
+android/app/debug
+android/app/profile
+android/app/release
